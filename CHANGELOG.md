@@ -78,6 +78,10 @@ others were verified to be false positives and left alone.
   since what is asserted is which path reaches crypto11, not that anything succeeds. An unknown
   `--provider` / `--old-provider` now also names the offending value instead of reporting a bare
   "unknown provider".
+- **The documentation gave the `aes-gcm` IV as 96 bits.** It is 128 bits (16 bytes), crypto11's
+  default `GCMIVLength`, which the plugin does not override; a JWE produced by the `aes-gcm`
+  family carries a 16-byte IV. `docs/cryptographic-schemes.md` and the glossary entry for
+  *Nonce* now give the size per family, and where each IV comes from. No code change.
 
 ### Removed
 
@@ -110,11 +114,35 @@ others were verified to be false positives and left alone.
 
 ### Changed
 
+- **Eclipse KeyPont dependencies bumped to the newest tag in each project: `crypto11/v2` to
+  `v2.0.0-rc10`, `gose` to `v1.0.0-rc11` and `pkcs11-go` to `v1.4.0`.** `crypto11` `rc10`
+  deprecates its `Cka*` attribute aliases in favour of pkcs11-go's `CKA_*` constants, so
+  staticcheck reported `SA1019` at all 19 places the plugin, its tests and
+  `tools/create-dev-token` used them; they now name `cryptoki.CKA_*` directly. Each alias is
+  defined as `AttributeType(pkcs11.CKA_*)` and `AttributeType` is `uint`, so this changes a name
+  and nothing else.
+  The three versions are co-selected, not overridden: `gose v1.0.0-rc11` is the release that
+  declares `crypto11 v2.0.0-rc10`, which is what makes the newest `crypto11` reachable at all.
+  Note that these tags cannot be reached with `go get -u`: a prerelease is ordered by its
+  alphanumeric identifier, so `rc10` and `rc11` sort **below** `rc9` and `rc8`, and `go get -u`
+  will happily settle on an older build. KeyPont needs dot-separated prerelease identifiers
+  (`v2.0.0-rc.10`) for `-u` to see them.
 - **Go bumped from 1.27.2 to 1.27.3** (`go` directive in `go.mod`, `.go-version`, the
   `GOLANG_VERSION` build arg in the `Containerfile`, and the version references in
   `docs/installation.md`). go1.27.3 is a patch release that fixes the `crypto/x509`
   standard-library vulnerability `GO-2026-6809` ("distrust compromised intermediate
   certificates") flagged by `govulncheck` on go1.27.2.
+- **Each KEK is resolved on the token once, not on every request.** `Encrypt` and `Decrypt`
+  looked up the KEK (and, for `aes-cbc`, the HMAC key) with `C_FindObjects` on every call, plus
+  attribute reads, more for a key pair; on a network HSM (Luna Network HSM, DPoD) each of those
+  calls is a round trip. The provider now keeps the crypto11 key object from the first lookup
+  (`pkg/providers/keycache.go`). If an operation with a cached key fails, the key is dropped and
+  the operation retried once with a fresh lookup, so a KEK deleted and re-created under the same
+  `CKA_ID` and `CKA_LABEL` is still picked up without a restart, as before; a panic raised by
+  crypto11 during the operation (its `cipher.AEAD` and `cipher.BlockMode` report token failures
+  that way) now fails the request instead of the process. `rsa-oaep` encryption, which uses
+  only the public key and in software, still looks the key pair up on every call: nothing would
+  tell a cached one that the key had been replaced.
 - **CLI help reviewed end to end.** Every `Short`, `Long`, example and flag description was
   rewritten to say what the command actually does. The notable corrections:
   - the root command described itself as "Thales KMS Server for K8S" and never mentioned that
@@ -280,7 +308,7 @@ and [pkcs11-go](https://github.com/eclipse-keypont/pkcs11-go) from the
   keys for every supported algorithm family (AES-GCM, AES-CBC+HMAC, RSA-OAEP, ML-KEM), with a
   `--socket` flag and its own `--version` output; built in CI alongside the main plugin.
 - End-to-end `serve rotation` tests covering all 16 old/new algorithm-family combinations.
-- A Cryptography Bill of Materials-style Notices generator (`go-licenses`-based `NOTICES.md`).
+- A Cryptography Bill of Materials-style Notices generator (`go-licenses`-based `NOTICE.md`).
 - CI workflows for build, lint, secret scanning (GitHub native) and OpenSSF Scorecard; `make lint-fix`
   Makefile target.
 
