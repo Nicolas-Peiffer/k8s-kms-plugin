@@ -78,6 +78,33 @@ others were verified to be false positives and left alone.
   since what is asserted is which path reaches crypto11, not that anything succeeds. An unknown
   `--provider` / `--old-provider` now also names the offending value instead of reporting a bare
   "unknown provider".
+- **The documentation gave the `aes-gcm` IV as 96 bits.** It is 128 bits (16 bytes), crypto11's
+  default `GCMIVLength`, which the plugin does not override; a JWE produced by the `aes-gcm`
+  family carries a 16-byte IV. `docs/cryptographic-schemes.md` and the glossary entry for
+  *Nonce* now give the size per family, and where each IV comes from. No code change.
+- **`serve rotation` spun forever on a fatal gRPC listener error.** `grpcRotation` still carried
+  the `goto START` loop that was removed from `grpcServe`: `grpc.Server.Serve` closes its
+  listener before returning, so re-entering it failed instantly, and the loop turned one fatal
+  `Accept` error into a tight CPU spin and a per-iteration `slog.Error` flood. The socket was
+  already dead, so the process stayed up while serving nothing, and a supervisor saw no failure to
+  restart. `serve rotation` now calls the same `grpcServe` as `serve` rather than a second copy,
+  and its `RunE` returns the error instead of discarding it — the discarded error would have
+  produced exit 0 even with the loop fixed.
+- **The module builds on 32-bit targets (`linux/386`, `linux/arm`).** The
+  minimum `pkcs11-go` is now
+  [`v1.6.2`](https://github.com/eclipse-keypont/pkcs11-go/releases/tag/v1.6.2).
+  That line carries the [`v1.4.2`](https://github.com/eclipse-keypont/pkcs11-go/releases/tag/v1.4.2)
+  fix for four `CK_ULONG`-to-`size_t` conversions in the binding's cgo shim, which fail to
+  compile under ILP32 only (`pkcs11-go#58`); `v1.5` adds an opt-in `pkcs11_system_headers`
+  build tag for distributions that cannot vendor the OASIS headers, and `v1.6` normalises the
+  generated constants, adding the NSS spellings of existing names and dropping NSS internals
+  that are not PKCS #11 constants. Neither removes anything this plugin uses.
+- **The 4-byte `CKA_VALUE_LEN` decoding is now tested.** That is the branch a
+  32-bit target takes; it was previously unreachable on every architecture the
+  suite ran on. The decoding moved out of `aesGcmAlgFromKey` into
+  `aesGcmAlgFromValueLen`, with a table test covering both the 4- and 8-byte
+  widths, wrong widths, an unsupported key length, and a 64-bit length that must
+  not be truncated to its low half.
 
 ### Removed
 
@@ -110,11 +137,78 @@ others were verified to be false positives and left alone.
 
 ### Changed
 
+- **`gose v1.0.0-rc11 → v1.0.0-rc.12`.** That release moves gose to `crypto11/v2 v2.0.3`
+  and `pkcs11-go v1.6.2`, the versions this branch names directly, so the declared graph
+  matches what the build resolves instead of a gose still asking for the previous stack.
+  No public API used by the plugin changed; the same release folds the 32-bit build fix
+  and the `linux/386` + `linux/arm` CI legs into its `v1.0.0` changelog section.
+
+- **`crypto11/v2` moved from v2.0.0 to `v2.0.3`.** That release raises crypto11's own
+  minimum `pkcs11-go` to v1.6.2 — the version this branch moves to — so the whole stack resolves
+  one binding rather than a newer `pkcs11-go` on top of a crypto11 that asked for v1.4.2. It
+  changes no public API: it adds REUSE 3.3 headers and `LICENSES/`, collapses the local checks
+  into `make precommit`, and adds `make repack-check` for the Debian repack. `internal/pool`
+  stays Apache-2.0 and the module stays MIT, so `NOTICE.md` only follows the tags.
+
+- **Go bumped from 1.27.3 to 1.27.5** (`go` directive in `go.mod`, `.go-version`, the
+  `GOLANG_VERSION` build arg in the `Containerfile`, and the version references in
+  `docs/installation.md`). Both patch releases in between are security releases: go1.27.4 fixes
+  `GO-2026-6859` ("HTTP/1 server crash due to `MaxBytesReader` header race in `net/http`"), and
+  go1.27.5 fixes `GO-2026-7038` (excessive memory consumption from unused JSON errors in
+  `encoding/json`), `GO-2026-7051` (excessive CPU consumption in IDNA processing in `net/http`)
+  and `GO-2026-7052` (excessive CPU usage in `ReverseProxy` when forwarding many trailers).
+  `govulncheck` reported all four on go1.27.3.
+
+- **`golang.org/x/net` raised from `v0.61.0` to `v0.64.0`.** The vendored copy carries its own
+  fixes for `GO-2026-7051` and `GO-2026-7052`, which `govulncheck` reported against `v0.61.0`
+  independently of the toolchain. The indirect `golang.org/x/sys`, `golang.org/x/text` and
+  `golang.org/x/term` moves with it.
+
+- **`NOTICE.md` regenerated.** The committed copy still named `crypto11/v2 v2.0.0-rc10`, left
+  behind by the previous dependency refresh; it now reflects `go.mod` and the `golang.org/x/`
+  versions above.
+
+- **`--algorithm-family=rsa-oaep` is deprecated for new keys and now says so at startup.**
+  RSA-OAEP is not post-quantum safe — Shor's algorithm recovers an RSA-wrapped DEK once a
+  cryptographically relevant quantum computer exists — so a `WARN` line is logged as soon as the
+  family is selected, naming `ml-kem` (post-quantum key establishment, FIPS 203) and `aes-gcm`
+  (symmetric KEK, no RSA involved) as the replacements, and pointing at the migration procedure.
+  `serve rotation --old-algorithm-family=rsa-oaep` logs its own warning, worded as the expected
+  state while migrating rather than as a mistake: keeping the old KEK is the only way to read what
+  was written under it. Nothing is removed and no data becomes unreadable — the family still works,
+  and the `algorithm-family` annotation on every object already records `rsa-oaep`, so the objects
+  that need rewriting are identifiable. The flag help, the README and
+  `docs/cryptographic-schemes.md` carry the same notice.
+
+- **Eclipse KeyPont dependencies bumped to the newest tag in each project: `crypto11/v2` to
+  `v2.0.0-rc10`, `gose` to `v1.0.0-rc11` and `pkcs11-go` to `v1.4.0`.** `crypto11` `rc10`
+  deprecates its `Cka*` attribute aliases in favour of pkcs11-go's `CKA_*` constants, so
+  staticcheck reported `SA1019` at all 19 places the plugin, its tests and
+  `tools/create-dev-token` used them; they now name `cryptoki.CKA_*` directly. Each alias is
+  defined as `AttributeType(pkcs11.CKA_*)` and `AttributeType` is `uint`, so this changes a name
+  and nothing else.
+  The three versions are co-selected, not overridden: `gose v1.0.0-rc11` is the release that
+  declares `crypto11 v2.0.0-rc10`, which is what makes the newest `crypto11` reachable at all.
+  Note that these tags cannot be reached with `go get -u`: a prerelease is ordered by its
+  alphanumeric identifier, so `rc10` and `rc11` sort **below** `rc9` and `rc8`, and `go get -u`
+  will happily settle on an older build. KeyPont needs dot-separated prerelease identifiers
+  (`v2.0.0-rc.10`) for `-u` to see them.
 - **Go bumped from 1.27.2 to 1.27.3** (`go` directive in `go.mod`, `.go-version`, the
   `GOLANG_VERSION` build arg in the `Containerfile`, and the version references in
   `docs/installation.md`). go1.27.3 is a patch release that fixes the `crypto/x509`
   standard-library vulnerability `GO-2026-6809` ("distrust compromised intermediate
   certificates") flagged by `govulncheck` on go1.27.2.
+- **Each KEK is resolved on the token once, not on every request.** `Encrypt` and `Decrypt`
+  looked up the KEK (and, for `aes-cbc`, the HMAC key) with `C_FindObjects` on every call, plus
+  attribute reads, more for a key pair; on a network HSM (Luna Network HSM, DPoD) each of those
+  calls is a round trip. The provider now keeps the crypto11 key object from the first lookup
+  (`pkg/providers/keycache.go`). If an operation with a cached key fails, the key is dropped and
+  the operation retried once with a fresh lookup, so a KEK deleted and re-created under the same
+  `CKA_ID` and `CKA_LABEL` is still picked up without a restart, as before; a panic raised by
+  crypto11 during the operation (its `cipher.AEAD` and `cipher.BlockMode` report token failures
+  that way) now fails the request instead of the process. `rsa-oaep` encryption, which uses
+  only the public key and in software, still looks the key pair up on every call: nothing would
+  tell a cached one that the key had been replaced.
 - **CLI help reviewed end to end.** Every `Short`, `Long`, example and flag description was
   rewritten to say what the command actually does. The notable corrections:
   - the root command described itself as "Thales KMS Server for K8S" and never mentioned that
@@ -229,6 +323,12 @@ others were verified to be false positives and left alone.
   duplicate stacks (order-preserving) before the upload, so findings still reach the
   Security tab. Upstream `golang/vuln` has not fixed `stacks()` as of the pinned revision.
 
+- **CI builds `linux/386` and `linux/arm` (armv7) in addition to amd64.** The
+  plugin links the PKCS#11 stack through cgo, so an ILP32-only break in the
+  binding underneath it could not be seen by an amd64-only matrix. Both entries
+  run `go vet ./...` and `go build ./...` with `CGO_ENABLED=1` forced, since it
+  defaults to `0` for a cross target.
+
 ## v1.0.0 — first stable release: KMS v2, PKCS#11 v3.2 and ML-KEM
 
 `k8s-kms-plugin` has been on `0.x` since its start, with no stability contract. v1.0.0 is its first
@@ -280,7 +380,7 @@ and [pkcs11-go](https://github.com/eclipse-keypont/pkcs11-go) from the
   keys for every supported algorithm family (AES-GCM, AES-CBC+HMAC, RSA-OAEP, ML-KEM), with a
   `--socket` flag and its own `--version` output; built in CI alongside the main plugin.
 - End-to-end `serve rotation` tests covering all 16 old/new algorithm-family combinations.
-- A Cryptography Bill of Materials-style Notices generator (`go-licenses`-based `NOTICES.md`).
+- A Cryptography Bill of Materials-style Notices generator (`go-licenses`-based `NOTICE.md`).
 - CI workflows for build, lint, secret scanning (GitHub native) and OpenSSF Scorecard; `make lint-fix`
   Makefile target.
 
